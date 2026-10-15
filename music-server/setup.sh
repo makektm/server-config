@@ -149,7 +149,10 @@ cp "$SCRIPT_DIR/bt-softvol-init.service" /etc/systemd/system/bt-softvol-init.ser
 echo "  -> /etc/systemd/system/bt-softvol-init.service"
 
 # mopidy-pipeline-watchdog: restart playback if gstreamer pipeline dies
-install -m 755 "$SCRIPT_DIR/mopidy-pipeline-watchdog.sh" /usr/local/bin/mopidy-pipeline-watchdog.sh
+# (BT MAC substituted so its BT-reconnect tier targets the right speaker)
+sed "s/AE:EC:81:96:06:B7/$C50BT_MAC/g" "$SCRIPT_DIR/mopidy-pipeline-watchdog.sh" \
+  > /usr/local/bin/mopidy-pipeline-watchdog.sh
+chmod 755 /usr/local/bin/mopidy-pipeline-watchdog.sh
 cp "$SCRIPT_DIR/mopidy-pipeline-watchdog.service" /etc/systemd/system/mopidy-pipeline-watchdog.service
 echo "  -> /usr/local/bin/mopidy-pipeline-watchdog.sh"
 echo "  -> /etc/systemd/system/mopidy-pipeline-watchdog.service"

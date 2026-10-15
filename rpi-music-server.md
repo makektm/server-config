@@ -249,7 +249,7 @@ Then test:
 - **BlueALSA keep-alive** — without `--keep-alive`, BlueALSA tears down the A2DP transport the instant the last PCM client disconnects (even between tracks). This causes `GStreamer error: Internal data stream error` in Mopidy and cascading WebSocket failures in Iris ("pusher is not connected"). The `bluealsa-override.conf` sets `--keep-alive=30` (seconds). After pausing audio, the BT transport stays open for 30 seconds — resuming within that window is instant. Resuming after 30+ seconds requires A2DP renegotiation (~4 second delay before audio starts).
 - **Mopidy-Bandcamp pydantic UUID crash** — Bandcamp returns artists with an empty `musicbrainz_id`. pydantic v2 (used by Mopidy 4.x) rejects `""` as an invalid UUID, causing a `ValidationError` that drops the active audio stream. `setup.sh` patches `library.py` in-place replacing `musicbrainz_id=""` with `musicbrainz_id=None`. Re-apply the patch after upgrading `Mopidy-Bandcamp`.
 - **BT disconnect recovery** — Mopidy and Raspotify don't gracefully recover when the C50BT fully disconnects mid-stream. Restart the service after reconnecting: `sudo systemctl restart mopidy` or `sudo systemctl restart raspotify`.
-- **Mopidy pipeline watchdog** — `mopidy-pipeline-watchdog.service` tails the Mopidy journal and, on any `GStreamer error` (broadened from the original `Internal data stream error`-only match — see `bluealsa-override.conf` history), issues an RPC `core.playback.stop` then `core.playback.play` to rebuild the gstreamer pipeline; the 3rd strike in a 5-minute window escalates to `systemctl restart mopidy`. Without this, playback state stays `"playing"` but no audio reaches the speaker until manual intervention. Logs to syslog with tag `mopidy-watchdog`.
+- **Mopidy pipeline watchdog** — `mopidy-pipeline-watchdog.service` tails the Mopidy journal for any `GStreamer error`. It then escalates within a 30-minute window: RPC stop/play, then a BT speaker reconnect plus play, then a BT reconnect plus `systemctl restart mopidy`, then give up. Without it, playback state stays `"playing"` but no audio reaches the speaker until someone steps in. It logs `key=value` lines under the syslog tag `mopidy-watchdog` (see "Reading the watchdog log" under Troubleshooting). Until 2026-10-15 the window was 5 minutes with no BT tier. A fault recurring once per song (about every 4 min) then never escalated, and it ran stop/play 28 times in two hours on 2026-10-14 without fixing anything.
 - **Silent pipeline hang (no GStreamer error logged at all)** — sometimes `alsasink`'s blocking ALSA write to the BlueALSA-backed `btvolume` device just hangs — seen right after BlueALSA's IO thread pauses/resumes between tracks — without GStreamer ever posting a bus error. State stays `"playing"`, position freezes at whatever it was, and the log watchdog above never fires because there's no `GStreamer error` line to match. Fixed (2026-07-06) by inserting GStreamer's own `watchdog` element into the output pipeline: `output = queue2 ... ! watchdog timeout=20000 ! alsasink device=btvolume` in `mopidy.conf`. It posts a real bus error after 20s of no dataflow, which the existing log-based watchdog above then catches and recovers from — no new polling script needed. Requires `gstreamer1.0-plugins-bad` (`setup.sh` installs it with `--no-install-recommends` to skip ~40 unrelated codec/GUI deps).
 - **Do not remove `gst-plugin-spotify`** — despite the name looking unrelated to anything in this repo's tracked configs, it provides the `spotifyaudiosrc` GStreamer element that Mopidy's audio backend uses to actually stream `spotify:track:...` URIs (this is how Spotify tracks play *through Iris*, separate from Raspotify/Spotify-Connect). It's not in any apt repo — `setup.sh` downloads a prebuilt armhf `.deb` from `kingosticks/gst-plugins-rs-build` on GitHub and installs it with `dpkg --force-depends` (its declared dep `libglib2.0-0` was renamed to `libglib2.0-0t64` in Trixie, and no repo carries a package under that name anymore). If it's ever removed, playback fails with `GStreamer error: No URI handler implemented for "spotify"` and there is no other way to recover it except re-running that same download step from `setup.sh`.
 - **Restarting BlueALSA drops BT + causes Mopidy/Raspotify conflict** — `systemctl restart bluealsa` disconnects the C50BT. Mopidy's GStreamer pipeline then enters an error loop repeatedly trying to grab the BlueALSA device, which fights with Raspotify (both can't hold the single-stream PCM). After any BlueALSA restart, always run: `bluetoothctl connect AE:EC:81:96:06:B7 && sudo systemctl restart mopidy`.
@@ -259,6 +259,66 @@ Then test:
 - **Iris system actions need a sudoers rule that isn't installed by pip** — the "Restart Mopidy" / "Upgrade Iris" / "Local scan" buttons in the Iris UI shell out to `mopidy_iris/system.sh` via `sudo`, which fails with `Password-less access to .../system.sh was refused` unless `/etc/sudoers.d/mopidy-iris` grants the `mopidy` user a NOPASSWD rule for that exact script. Neither `pip install mopidy-iris` nor Mopidy itself sets this up — `setup.sh` now installs `mopidy-iris-sudoers` for it. Without it, restarting Mopidy always requires SSH.
 
 ## Troubleshooting
+
+### Debugging runbook (start here)
+Work through these in order. Every command runs from a dev machine in this repo. Each WARN/FAIL in the scripts prints a `next:` line that points back to a step here.
+
+**1. Check the current state.**
+```bash
+ssh pi@192.168.1.186 bash -s < music-server/healthcheck.sh
+```
+This checks services, memory, disk, throttling, the speaker link, caches, a live Spotify login probe, watchdog fixes in the last 6h, and errors in the last 15 min. If everything is OK but the user says it was bad *earlier*, go to step 2.
+
+**2. Look back in time.**
+```bash
+ssh pi@192.168.1.186 bash -s -- --history 24 < music-server/healthcheck.sh
+```
+This shows watchdog fixes per hour, by action and outcome, plus the source playing when it broke and the median gap between faults. It also shows Mopidy errors by type, Bluetooth drops, live speed to Bandcamp and Spotify, and Pi pressure.
+
+**3. Faults recur about once per song (median gap 150–360s).**
+This is the known BT stall. `alsasink` hangs writing to BlueALSA after the BT link pauses and resumes at a track change (see Known Caveats). The watchdog handles it automatically: first stop/play, then a BT reconnect, then a Mopidy restart. If it keeps happening:
+- Power-cycle the speaker. The user reports a BT reconnect "sometimes helps", which is what tier 2 automates.
+- To reconnect by hand: `ssh pi@192.168.1.186 'bluetoothctl disconnect AE:EC:81:96:06:B7; sleep 2; bluetoothctl connect AE:EC:81:96:06:B7'`. This cuts audio for a few seconds.
+- Note which source it was (`track=spotify:` or `track=bandcamp:` in the watchdog log). That's the best clue to a real fix.
+
+**4. The watchdog gave up, or fixes come back `still-stuck`.**
+Every automatic tier failed. Escalate by hand, stopping when music works:
+```bash
+ssh pi@192.168.1.186 'sudo systemctl restart bluealsa && sleep 3 && sudo systemctl restart bt-auto-connect mopidy'
+ssh pi@192.168.1.186 'sudo reboot'     # last resort; also restarts printing
+```
+Then gather evidence for a real fix:
+```bash
+ssh pi@192.168.1.186 'journalctl -t mopidy-watchdog --since "-2h"'          # what the watchdog did
+ssh pi@192.168.1.186 'journalctl -u mopidy -u bluealsa --since "-30min" | grep -v " D: "'
+```
+
+**5. Before changing anything on the Pi, check for drift.**
+```bash
+music-server/check-drift.sh        # add -v for diffs
+```
+This compares every file `setup.sh` deploys against the Pi. `DRIFT` means the repo and the Pi disagree, so decide which is right and make them match. Fix on the Pi by hand only to test. Then commit the change here, or the next `setup.sh` run will silently undo it. `COMMENTS` is harmless.
+
+**6. Deploy one changed file without re-running all of setup.sh.**
+```bash
+scp music-server/mopidy-pipeline-watchdog.sh pi@192.168.1.186:/tmp/
+ssh pi@192.168.1.186 'sudo install -m 755 /tmp/mopidy-pipeline-watchdog.sh /usr/local/bin/ && sudo systemctl restart mopidy-pipeline-watchdog'
+```
+The destination for each file is in [Config Files](#config-files). Restarting `mopidy-pipeline-watchdog` doesn't interrupt music. Restarting `mopidy` or `bluealsa` does. Then re-run `check-drift.sh`.
+
+#### Reading the watchdog log
+`journalctl -t mopidy-watchdog` lines are `key=value`:
+
+| Line | Meaning |
+|---|---|
+| `event=error strike=1/3 action=stop-play` | Fault seen; cheap fix (about a 3s gap) |
+| `event=error strike=2/3 action=bt-reconnect+play` | Second fault in 30 min; reconnect speaker (about a 10s gap) |
+| `event=error strike=3/3 action=bt-reconnect+restart-mopidy` | Third fault; heaviest fix (about a 20s gap) |
+| `event=result result=recovered` / `still-stuck` | Whether playback position moved 13s after the fix |
+| `event=ignored reason=cooldown` | Error caused by the fix itself; not counted |
+| `event=give-up` | 4th+ fault in 30 min; does nothing, retries once old strikes age out |
+| `gstreamer error; restarting playback (fix N/3)` | Old format, before 2026-10-15 |
+
 
 ### Bluetooth adapter won't power on
 ```bash
@@ -307,6 +367,9 @@ The `mopidy` user needs to be in the `bluetooth` group.
 sudo usermod -aG bluetooth mopidy
 sudo systemctl restart mopidy
 ```
+
+### Music felt laggy / stuttery earlier
+Use `--history`. See [Debugging runbook](#debugging-runbook-start-here) step 2.
 
 ### Audio is choppy / buffer underruns
 The Pi Zero 2 W is weak. Reduce CPU contention:
@@ -440,4 +503,5 @@ All config files are in the `music-server/` directory:
 | `mopidy-spotify-login-watchdog.service` | `/etc/systemd/system/mopidy-spotify-login-watchdog.service` |
 | `mopidy-iris-sudoers` | `/etc/sudoers.d/mopidy-iris` |
 | `healthcheck.sh` | `/usr/local/bin/music-server-healthcheck` |
+| `check-drift.sh` | Not deployed. Run from a dev machine to diff the repo against the Pi |
 | `setup.sh` | Run once with `sudo bash setup.sh` |

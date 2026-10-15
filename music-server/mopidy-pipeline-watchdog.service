@@ -1,7 +1,8 @@
 # Watchdog that auto-recovers when Mopidy's gstreamer pipeline emits any
 # "GStreamer error" but playback stays "playing" (no audio out). Tiered:
-# stop/play first, then `systemctl restart mopidy` on the 3rd strike inside
-# the rolling window. Rate-limited inside the script.
+# stop/play, then BT speaker reconnect, then `systemctl restart mopidy`,
+# counting strikes in a 30-minute window. Runs as root (needs bluetoothctl
+# and systemctl). Logs: journalctl -t mopidy-watchdog
 #
 # Copy to /etc/systemd/system/mopidy-pipeline-watchdog.service
 
