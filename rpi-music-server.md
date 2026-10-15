@@ -1,5 +1,7 @@
 # RPi Zero 2 W — Music Server (Spotify + Bandcamp)
 
+> **2026-10-15:** printing moved to a different device, and this Pi was renamed from `printer` to `music-server`. It now runs only the music stack. CUPS and Samba are still installed but disabled. Mentions of the print server below are history: they explain why this design was chosen.
+
 ## Problem
 
 We want to stream music from **Spotify** and **Bandcamp** through the RPi Zero 2 W that already runs as a print server. Audio output is to a **C50BT Bluetooth speaker**. No cloud-dependent or SaaS-only solutions — everything runs locally on the Pi.
@@ -25,8 +27,7 @@ Mopidy-Spotify v5.0 moved past the deprecated libspotify, but it's alpha quality
 
 | Component | Details |
 |-----------|---------|
-| Print/music server | Raspberry Pi Zero 2 W |
-| Printer | Canon LBP2900 (USB) — see [print server doc](rpi-print-server.md) |
+| Music server | Raspberry Pi Zero 2 W, hostname `music-server` (`music-server.local`) |
 | Speaker | C50BT (Bluetooth A2DP) |
 | Network | USB ethernet (192.168.1.186), Realtek USB 10/100/1000 via `cdc_ether` |
 
@@ -41,7 +42,7 @@ Mopidy-Spotify v5.0 moved past the deprecated libspotify, but it's alpha quality
 | [Mopidy-Iris](https://github.com/jaedb/Iris) | Web UI for Mopidy |
 | [BlueALSA](https://github.com/Arkq/bluez-alsa) (`bluez-alsa-utils`) | Bluetooth A2DP audio via ALSA — no PulseAudio needed |
 | BlueZ | Bluetooth pairing/connection |
-| Existing: CUPS, Samba, captdriver | Print server (unchanged) |
+| CUPS, Samba, captdriver | Former print server; installed but disabled since 2026-10-15 |
 
 ## Audio Pipeline
 
@@ -226,14 +227,12 @@ systemctl status bluealsa              # Active (running)
 systemctl status raspotify             # Active (running)
 systemctl status mopidy                # Active (running)
 aplay -D btspeaker /usr/share/sounds/alsa/Front_Center.wav   # Audio from C50BT
-lpstat -p                              # Print server still works
 free -h                                # RAM usage under ~300MB
 ```
 
 Then test:
 - Spotify app → Devices → "MakeKTM Pi" → play → audio from C50BT
 - Browser → `http://192.168.1.186:6680/iris` → search Bandcamp → play → audio from C50BT
-- `echo "test" | lp` → printer still works
 
 ## Known Caveats
 
@@ -267,7 +266,7 @@ Work through these in order. Every command runs from a dev machine in this repo.
 ```bash
 ssh pi@192.168.1.186 bash -s < music-server/healthcheck.sh
 ```
-This checks services, memory, disk, throttling, the speaker link, caches, a live Spotify login probe, watchdog fixes in the last 6h, and errors in the last 15 min. If everything is OK but the user says it was bad *earlier*, go to step 2.
+This checks services, memory, disk, throttling, the speaker link, caches, a live Spotify login probe, playback speed (if playing), watchdog fixes in the last 6h, and errors in the last 15 min. If everything is OK but the user says it was bad *earlier*, go to step 2.
 
 **2. Look back in time.**
 ```bash
@@ -285,7 +284,7 @@ This is the known BT stall. `alsasink` hangs writing to BlueALSA after the BT li
 Every automatic tier failed. Escalate by hand, stopping when music works:
 ```bash
 ssh pi@192.168.1.186 'sudo systemctl restart bluealsa && sleep 3 && sudo systemctl restart bt-auto-connect mopidy'
-ssh pi@192.168.1.186 'sudo reboot'     # last resort; also restarts printing
+ssh pi@192.168.1.186 'sudo reboot'     # last resort; fixed a degraded BT link on 2026-10-15
 ```
 Then gather evidence for a real fix:
 ```bash
@@ -305,6 +304,16 @@ scp music-server/mopidy-pipeline-watchdog.sh pi@192.168.1.186:/tmp/
 ssh pi@192.168.1.186 'sudo install -m 755 /tmp/mopidy-pipeline-watchdog.sh /usr/local/bin/ && sudo systemctl restart mopidy-pipeline-watchdog'
 ```
 The destination for each file is in [Config Files](#config-files). Restarting `mopidy-pipeline-watchdog` doesn't interrupt music. Restarting `mopidy` or `bluealsa` does. Then re-run `check-drift.sh`.
+
+**7. It stutters every few seconds right now.**
+```bash
+ssh pi@192.168.1.186 bash -s -- --speed 20 < music-server/healthcheck.sh
+```
+This measures how far the music moved against real time, and how fast data goes out over Bluetooth. Healthy is 95–100%, with BT throughput at or above what the codec needs (about 328 kbps at SBC's default "high" quality). On 2026-10-15 it read 68% and 242 kbps: a stutter every few seconds, with no errors in any log. That same morning the USB Ethernet adapter dropped twice, and the second time the Pi fell off the network. A power cycle restored 100% and 345 kbps. So a low reading with a strong signal means the Pi is in a bad state, not that the radio band is busy. To fix it:
+- Reconnect the speaker (step 3).
+- If it's still under 95%, `sudo reboot`.
+
+The normal health check runs a 15s version of this whenever Mopidy is playing.
 
 #### Reading the watchdog log
 `journalctl -t mopidy-watchdog` lines are `key=value`:

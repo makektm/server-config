@@ -14,6 +14,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 C50BT_MAC="AE:EC:81:96:06:B7"
+PI_HOSTNAME="music-server"
 
 echo "=== RPi Music Server Setup ==="
 echo ""
@@ -23,6 +24,11 @@ if [ "$EUID" -ne 0 ]; then
   echo "ERROR: Run this script with sudo."
   exit 1
 fi
+
+# --- Hostname (the 127.0.1.1 line in /etc/hosts must match, or sudo warns) ---
+hostnamectl set-hostname "$PI_HOSTNAME"
+sed -i -E "s/^(127\.0\.1\.1[[:space:]]+).*/\1$PI_HOSTNAME/" /etc/hosts
+grep -q "^127\.0\.1\.1" /etc/hosts || echo "127.0.1.1 $PI_HOSTNAME" >> /etc/hosts
 
 # --- 1. System packages ---
 echo "[1/9] Installing system packages..."

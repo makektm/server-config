@@ -8,6 +8,7 @@
 # Usage: ./healthcheck.sh          (run on the Pi, or `ssh pi@host bash -s < healthcheck.sh`)
 #        ./healthcheck.sh --history [HOURS]   (default 24; for "music felt laggy earlier")
 #        ssh pi@host bash -s -- --history 48 < healthcheck.sh
+#        ./healthcheck.sh --speed [SECONDS]   (default 20; "is it stuttering right now?")
 # Exit code: 0 if everything passed, 1 if anything failed.
 # --history is a report only: it always exits 0.
 #
@@ -23,6 +24,14 @@ pass() { printf "  \033[32mOK\033[0m    %s\n" "$1"; }
 warn() { printf "  \033[33mWARN\033[0m  %s\n" "$1"; }
 fail() { printf "  \033[31mFAIL\033[0m  %s\n" "$1"; FAIL_COUNT=$((FAIL_COUNT + 1)); }
 hint() { printf "        next: %s\n" "$1"; }
+
+# Mopidy JSON-RPC (same helpers as mopidy-pipeline-watchdog.sh)
+rpc() {
+  curl -s -m 5 -X POST "$RPC_URL" -H 'Content-Type: application/json' \
+    -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"$1\"}"
+}
+rpc_result() { rpc "$1" | sed -nE 's/.*"result":"?([^",}]*)"?.*/\1/p'; }
+current_track() { rpc core.playback.get_current_track | grep -oE '"uri":"[^"]+"' | head -1 | cut -d'"' -f4; }
 
 # Summarise mopidy-watchdog log lines (from mopidy-pipeline-watchdog.sh) given
 # on stdin as `journalctl -o short-iso` output. Understands both the current
@@ -74,6 +83,59 @@ watchdog_summary() {
   fi
 }
 
+
+# Is music actually playing at real speed? Compares how far Mopidy's play
+# position moved against wall-clock time over a sample. When the BT link
+# can't carry the stream, alsasink blocks and position falls behind: on
+# 2026-10-15 it ran at 68% (242 kbps sent over BT vs the 328 kbps SBC needs),
+# heard as a stutter every few seconds, and a reboot restored 100%/345 kbps.
+# Also reports BT throughput from the adapter's TX byte counter.
+playback_speed() {
+  local secs="$1" state t0 t1 p0 p1 u0 u1 b0 b1 have_tx=0
+  state=$(rpc_result core.playback.get_state)
+  if [ "$state" != "playing" ]; then
+    pass "skipped: Mopidy is '$state', not playing (Spotify Connect via Raspotify isn't measured)"
+    return
+  fi
+  tx_bytes() { hciconfig hci0 2>/dev/null | sed -nE 's/.*TX bytes:(-?[0-9]+).*/\1/p'; }
+  b0=$(tx_bytes); [ -n "$b0" ] && have_tx=1
+  u0=$(current_track); p0=$(rpc_result core.playback.get_time_position); t0=$(date +%s.%N)
+  sleep "$secs"
+  b1=$(tx_bytes); u1=$(current_track); p1=$(rpc_result core.playback.get_time_position); t1=$(date +%s.%N)
+
+  if [ "$u0" != "$u1" ] || ! [[ "$p0" =~ ^[0-9]+$ && "$p1" =~ ^[0-9]+$ ]]; then
+    warn "track changed or Mopidy didn't answer during the sample; can't measure"
+    hint "re-run: --speed $secs"
+    return
+  fi
+
+  local pct kbps="" need msg
+  pct=$(awk -v p=$((p1 - p0)) -v a="$t0" -v b="$t1" 'BEGIN{printf "%.0f", p / 10 / (b - a)}')
+  # TX counter is a signed 32-bit value that wraps; mask the difference
+  (( have_tx )) && kbps=$(awk -v d=$(( (b1 - b0) & 0xFFFFFFFF )) -v a="$t0" -v b="$t1" 'BEGIN{printf "%.0f", d * 8 / (b - a) / 1000}')
+  need=$(journalctl -u bluealsa -b --no-pager -o cat 2>/dev/null | sed -nE 's/.*SBC setup:.*=> ([0-9]+) bps.*/\1/p' | tail -1)
+  [ -n "$need" ] && need=$((need / 1000))
+
+  if ! [[ "$pct" =~ ^[0-9]+$ ]]; then
+    warn "couldn't compute playback speed (p0=$p0 p1=$p1)"
+    hint "re-run: --speed $secs"
+    return
+  fi
+
+  msg="music played at ${pct}% of real time over ${secs}s"
+  [ -n "$kbps" ] && msg="$msg; BT sent ${kbps} kbps"
+  [ -n "$need" ] && msg="$msg (codec needs ~${need})"
+
+  if (( pct >= 95 )); then
+    pass "$msg"
+  elif (( pct >= 80 )); then
+    warn "$msg"
+    hint "slightly behind: re-run to confirm; if it stays under 95%, see runbook step 7"
+  else
+    fail "$msg"
+    hint "stuttering: the BT link can't keep up. Reconnect the speaker, then reboot if still slow (runbook step 7)"
+  fi
+}
 
 # --history: look back over the last N hours for the things that cause lag.
 # The normal check only scans 15 minutes, so a bad afternoon is invisible by
@@ -157,6 +219,14 @@ history_report() {
 }
 
 case "${1:-}" in
+  --speed)
+    secs="${2:-20}"
+    case "$secs" in ''|*[!0-9]*) echo "usage: $0 --speed [SECONDS]" >&2; exit 2;; esac
+    echo "=== Playback speed — ${secs}s sample — $(date) ==="
+    playback_speed "$secs"
+    (( FAIL_COUNT == 0 ))
+    exit $?
+    ;;
   --history)
     hours="${2:-24}"
     case "$hours" in ''|*[!0-9]*) echo "usage: $0 --history [HOURS]" >&2; exit 2;; esac
@@ -164,7 +234,7 @@ case "${1:-}" in
     exit 0
     ;;
   "") ;;
-  *) echo "usage: $0 [--history [HOURS]]" >&2; exit 2 ;;
+  *) echo "usage: $0 [--history [HOURS] | --speed [SECONDS]]" >&2; exit 2 ;;
 esac
 
 echo "=== Music Server Health Check — $(date) ==="
@@ -200,7 +270,7 @@ disk_pct=$(df -P / | awk 'NR==2{gsub("%","",$5); print $5}')
 disk_avail=$(df -Ph / | awk 'NR==2{print $4}')
 if [ "$disk_pct" -ge 95 ]; then
   fail "Disk (/): ${disk_pct}% used, ${disk_avail} free"
-  hint "a full disk breaks Mopidy and printing. Biggest user is usually the spotify cache: see [Caches]"
+  hint "a full disk breaks Mopidy. Biggest user is usually the spotify cache: see [Caches]"
 elif [ "$disk_pct" -ge 85 ]; then
   warn "Disk (/): ${disk_pct}% used, ${disk_avail} free"
   hint "not urgent; check [Caches] below, the spotify audio cache is usually most of it"
@@ -267,6 +337,10 @@ else
   warn "Could not reach Mopidy RPC at $RPC_URL — is mopidy running?"
   hint "systemctl status mopidy; it takes ~15s to answer after a restart, so retry once"
 fi
+
+echo
+echo "[Playback speed — 15s sample]  (longer: --speed SECONDS)"
+playback_speed 15
 
 echo
 echo "[Watchdog fixes — last 6h]  (for longer: --history HOURS)"
