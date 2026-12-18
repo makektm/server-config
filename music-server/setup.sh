@@ -90,6 +90,10 @@ else
   echo "  WARNING: mopidy-bandcamp library.py not found at $BANDCAMP_LIB — patch skipped"
 fi
 
+# Patch Iris: one dead browser websocket makes every new one fail, leaving Iris
+# stuck on its welcome screen. See patch_iris_broadcast.py. Re-apply after upgrading Iris.
+python3 "$SCRIPT_DIR/patch_iris_broadcast.py" || true
+
 # Install bandcamp disk cache addon. Upstream mopidy-bandcamp makes one HTTPS
 # round-trip per lookup with no cache; loading a 67-track playlist takes ~38s
 # on the Pi Zero 2 W (Iris times out → 0 tracks displayed). Cache survives
